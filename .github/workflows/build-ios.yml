@@ -1,0 +1,300 @@
+# ======================================================================
+#  Rsdkv4 plus iOS  -  GitHub Actions 빌드 워크플로
+#
+#  넣을 위치 : .github/workflows/build-ios.yml
+#  필요한 것 : 레포 루트의 make_xcodeproj.py  (Xcode 프로젝트 생성기)
+#
+#  하는 일
+#    1) 레포 체크아웃 (서브모듈 포함)
+#    2) iOS용 의존성 빌드 -> dependencies/ios/ 에 배치
+#         SDL2.framework + libSDLMain.a
+#         libogg / libvorbis / libtheora(디코더) 정적 라이브러리
+#         (dependencies/ios/SDL2.framework 가 이미 있으면 이 단계는 건너뜀)
+#    3) make_xcodeproj.py 로 "Rsdkv4 plus iOS.xcodeproj" 생성
+#    4) xcodebuild 로 서명 없는 .ipa 빌드
+#    5) .ipa 와 생성된 .xcodeproj(zip) 를 Artifacts 로 업로드
+#
+#  실행 : Actions 탭 -> "Build iOS (Rsdkv4 plus)" -> Run workflow
+#  결과 : 실행 화면 맨 아래 Artifacts 에서 다운로드
+# ======================================================================
+name: Build iOS (Rsdkv4 plus)
+
+on:
+  workflow_dispatch:
+    inputs:
+      disable_plus:
+        description: "Plus DLC 끄기 (다른 사람에게 배포할 빌드는 반드시 켜기)"
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GEN_SCRIPT: make_xcodeproj.py
+  PROJECT_NAME: Rsdkv4 plus iOS
+  SCHEME: RSDKv4Plus
+  IOS_MIN: "13.0"
+  # 의존성 버전 (원본 레포 Android 빌드 문서와 같은 ogg/vorbis 버전)
+  SDL_TAG: release-2.32.10
+  OGG_VER: "1.3.5"
+  VORBIS_VER: "1.3.7"
+  THEORA_VER: "1.1.1"
+  NO_PLUS: "${{ inputs.disable_plus && '--no-plus' || '' }}"
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    # 새 Xcode(26)에서 문제가 생길 수 있어 macos-15 (Xcode 16.4) 로 고정했어요.
+    runs-on: macos-15
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: 체크아웃 (서브모듈 포함)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Xcode 선택 및 버전 확인
+        run: |
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app
+          fi
+          xcodebuild -version
+          cmake --version | head -1
+          python3 --version
+
+      - name: 미리 준비된 iOS 의존성이 있는지 확인
+        id: prebuilt
+        run: |
+          if [ -d dependencies/ios/SDL2.framework ] || [ -d dependencies/ios/SDL2.xcframework ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "dependencies/ios 에 SDL2 가 이미 있어서 의존성 빌드를 건너뜁니다."
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 의존성 캐시 복원
+        id: deps-cache
+        if: steps.prebuilt.outputs.found != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ios-deps
+          key: ios-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/*.yml') }}
+
+      - name: 의존성 빌드 (SDL2, ogg, vorbis, theora)
+        if: steps.prebuilt.outputs.found != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eo pipefail
+          ROOT="$PWD"
+          WORK="$ROOT/.ios-work"
+          OUT="$ROOT/.ios-deps"
+          PREFIX="$WORK/prefix"
+          rm -rf "$WORK" "$OUT"
+          mkdir -p "$WORK" "$PREFIX" "$OUT/lib" "$OUT/include"
+          JOBS="$(sysctl -n hw.ncpu)"
+          SDKFLAGS=(-arch arm64 "-miphoneos-version-min=$IOS_MIN")
+
+          CMAKE_IOS=(
+            -DCMAKE_SYSTEM_NAME=iOS
+            -DCMAKE_OSX_SYSROOT=iphoneos
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+            "-DCMAKE_OSX_DEPLOYMENT_TARGET=$IOS_MIN"
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+            "-DCMAKE_INSTALL_PREFIX=$PREFIX"
+          )
+
+          fetch() { curl -fL --retry 5 --retry-delay 5 -o "$2" "$1"; }
+
+          cd "$WORK"
+
+          echo "::group::소스 다운로드"
+          fetch "https://downloads.xiph.org/releases/ogg/libogg-$OGG_VER.tar.gz" ogg.tar.gz
+          fetch "https://downloads.xiph.org/releases/vorbis/libvorbis-$VORBIS_VER.tar.gz" vorbis.tar.gz
+          fetch "https://downloads.xiph.org/releases/theora/libtheora-$THEORA_VER.tar.gz" theora.tar.gz
+          for t in ogg vorbis theora; do tar xzf "$t.tar.gz"; done
+          git clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git sdl
+          echo "::endgroup::"
+
+          echo "::group::libogg"
+          cmake -S "libogg-$OGG_VER" -B build-ogg "${CMAKE_IOS[@]}" \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DINSTALL_DOCS=OFF
+          cmake --build build-ogg -j "$JOBS"
+          cmake --install build-ogg
+          echo "::endgroup::"
+
+          echo "::group::libvorbis"
+          cmake -S "libvorbis-$VORBIS_VER" -B build-vorbis "${CMAKE_IOS[@]}" \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+            "-DCMAKE_PREFIX_PATH=$PREFIX" \
+            "-DOGG_INCLUDE_DIR=$PREFIX/include" "-DOGG_LIBRARY=$PREFIX/lib/libogg.a"
+          cmake --build build-vorbis -j "$JOBS"
+          cmake --install build-vorbis
+          echo "::endgroup::"
+
+          # libtheora 는 CMake 가 없어서 디코더 소스만 직접 컴파일해요 (영상 재생에는 디코더만 필요)
+          echo "::group::libtheora (decoder)"
+          TH="$WORK/libtheora-$THEORA_VER"
+          mkdir -p build-theora
+          for f in apiwrapper bitpack decapiwrapper decinfo decode dequant fragment huffdec idct info internal quant state; do
+            xcrun --sdk iphoneos clang "${SDKFLAGS[@]}" -O2 -fPIC -w \
+              -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types \
+              "-I$TH/include" "-I$TH/lib" "-I$PREFIX/include" \
+              -c "$TH/lib/$f.c" -o "build-theora/$f.o"
+          done
+          ar rcs "$PREFIX/lib/libtheoradec.a" build-theora/*.o
+          mkdir -p "$PREFIX/include/theora"
+          cp "$TH/include/theora/"*.h "$PREFIX/include/theora/"
+          echo "::endgroup::"
+
+          echo "::group::SDL2 (Framework-iOS + SDL_uikit_main)"
+          xcodebuild -list -project sdl/Xcode/SDL/SDL.xcodeproj || true
+          xcodebuild -project sdl/Xcode/SDL/SDL.xcodeproj \
+            -target Framework-iOS -configuration Release -sdk iphoneos \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO "IPHONEOS_DEPLOYMENT_TARGET=$IOS_MIN" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            "SYMROOT=$WORK/sdl-build" build
+          FW="$(find "$WORK/sdl-build" -maxdepth 3 -type d -name SDL2.framework | head -1)"
+          [ -n "$FW" ] || { echo "::error::SDL2.framework 빌드 결과를 찾지 못했어요"; exit 1; }
+          cp -R "$FW" "$OUT/"
+          # 앱 main() -> SDL_UIKitRunApp 연결용 (원본 프로젝트의 libSDLMain.a 역할)
+          xcrun --sdk iphoneos clang "${SDKFLAGS[@]}" -O2 "-I$WORK/sdl/include" \
+            -c "$WORK/sdl/src/main/uikit/SDL_uikit_main.c" -o "$WORK/SDL_uikit_main.o"
+          ar rcs "$OUT/libSDLMain.a" "$WORK/SDL_uikit_main.o"
+          echo "::endgroup::"
+
+          # dependencies/ios 에 들어갈 결과물 정리
+          cp "$PREFIX/lib/libogg.a" "$PREFIX/lib/libvorbis.a" "$PREFIX/lib/libvorbisfile.a" \
+             "$PREFIX/lib/libtheoradec.a" "$OUT/lib/"
+          cp -R "$PREFIX/include/ogg" "$PREFIX/include/vorbis" "$PREFIX/include/theora" "$OUT/include/"
+          # 프레임워크 스타일 include (<Ogg/ogg.h> 등) 대비, 대소문자 구분 파일시스템이면 링크 추가
+          for p in ogg:Ogg vorbis:Vorbis theora:Theora; do
+            [ -e "$OUT/include/${p#*:}" ] || ln -s "${p%%:*}" "$OUT/include/${p#*:}"
+          done
+          find "$OUT" -maxdepth 2 | sort
+
+      - name: 의존성 캐시 저장
+        if: steps.prebuilt.outputs.found != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ios-deps
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+
+      - name: 의존성을 dependencies/ios 로 복사
+        if: steps.prebuilt.outputs.found != 'true'
+        run: |
+          mkdir -p dependencies/ios
+          cp -R .ios-deps/. dependencies/ios/
+          find dependencies/ios -maxdepth 2 | sort | head -60
+
+      - name: Xcode 프로젝트 생성 (make_xcodeproj.py)
+        run: |
+          if [ ! -f "$GEN_SCRIPT" ]; then
+            echo "::error::$GEN_SCRIPT 가 레포 루트에 없어요. 파일을 올려주세요."
+            exit 1
+          fi
+          # 참고: 정적 라이브러리(.a)로 링크하는 Ogg/Vorbis/Theora 는 '프레임워크를 못 찾았다'는 경고가 떠도 무시해도 돼요
+          python3 "$GEN_SCRIPT" --name "$PROJECT_NAME" --min-ios "$IOS_MIN" $NO_PLUS
+          ls -la "$PROJECT_NAME.xcodeproj"
+
+      - name: 빌드 설정 파일 작성 (서명 끄기 + 헤더 경로)
+        run: |
+          cat > ci.xcconfig <<'EOF'
+          CODE_SIGNING_ALLOWED = NO
+          CODE_SIGNING_REQUIRED = NO
+          CODE_SIGN_IDENTITY =
+          DEVELOPMENT_TEAM =
+          ONLY_ACTIVE_ARCH = NO
+          HEADER_SEARCH_PATHS = $(inherited) $(SRCROOT)/dependencies/ios/include $(SRCROOT)/dependencies/ios/SDL2.framework/Headers
+          EOF
+          cat ci.xcconfig
+
+      - name: xcodebuild (iOS 기기용 Release)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "$PROJECT_NAME.xcodeproj" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -xcconfig ci.xcconfig \
+            build 2>&1 | tee build.log
+
+      - name: 서명 없는 IPA 만들기
+        run: |
+          APP="$(find build/DerivedData/Build/Products -maxdepth 2 -type d -name "$SCHEME.app" | head -1)"
+          if [ -z "$APP" ]; then
+            echo "::error::빌드된 $SCHEME.app 을 찾지 못했어요"
+            exit 1
+          fi
+          rm -rf Payload "$SCHEME-unsigned.ipa"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry "$SCHEME-unsigned.ipa" Payload
+          ls -lh "$SCHEME-unsigned.ipa"
+
+      - name: 생성된 .xcodeproj 압축
+        if: always()
+        run: |
+          if [ -d "$PROJECT_NAME.xcodeproj" ]; then
+            zip -qry Rsdkv4-plus-iOS-xcodeproj.zip "$PROJECT_NAME.xcodeproj"
+          fi
+
+      - name: IPA 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: RSDKv4Plus-unsigned-ipa
+          path: RSDKv4Plus-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 생성된 .xcodeproj 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rsdkv4-plus-iOS-xcodeproj
+          path: Rsdkv4-plus-iOS-xcodeproj.zip
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: 빌드 로그 업로드 (실패 시)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: 오류 요약 (실패 시)
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "---- error 요약 ----"
+            grep -E "error:|fatal error:|Undefined symbols|ld: " build.log | sort -u | head -60 || true
+          fi
+
+      - name: 결과 요약
+        if: success()
+        run: |
+          {
+            echo "### 빌드 완료"
+            echo ""
+            echo "- Artifacts 의 \`RSDKv4Plus-unsigned-ipa\` 는 **서명되지 않은** IPA예요. Sideloadly / AltStore 같은 도구로 서명해서 설치하세요."
+            echo "- 게임 데이터(Data.rsdk)는 IPA에 들어 있지 않아요 (dependencies/ios/Data.rsdk 가 있을 때만 포함)."
+            echo "- Artifacts 의 \`Rsdkv4-plus-iOS-xcodeproj\` 는 이번에 생성된 Xcode 프로젝트예요. Mac 에서 열어볼 수 있어요."
+          } >> "$GITHUB_STEP_SUMMARY"
